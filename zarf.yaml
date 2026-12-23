@@ -2,7 +2,7 @@ apiVersion: zarf.dev/v1beta1
 kind: ZarfPackageConfig
 metadata:
   name: uds-quarantine
-  description: NetworkPolicy quarantine for UDS application packages
+  description: Automated containment and recovery for UDS application packages
   version: 0.1.0
 attachments:
   readme: README.md

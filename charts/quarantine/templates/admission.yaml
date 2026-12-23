@@ -1,6 +1,45 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
 metadata:
+  name: uds-quarantine-suspend-package
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: quarantine.uds.dev/quarantine
+          operator: Exists
+        - key: quarantine.uds.dev/recovery
+          operator: DoesNotExist
+    resourceRules:
+      - apiGroups: ["uds.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["packages"]
+        scope: Namespaced
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >
+          has(object.metadata.annotations)
+            ? [JSONPatch{op: "add", path: "/metadata/annotations/uds.dev~1reconcile", value: "suspended"},
+               JSONPatch{op: "add", path: "/metadata/annotations/quarantine.uds.dev~1suspend-owner",
+                 value: namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']}]
+            : [JSONPatch{op: "add", path: "/metadata/annotations", value:
+                 {"uds.dev/reconcile": "suspended",
+                  "quarantine.uds.dev/suspend-owner": namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']}}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: uds-quarantine-suspend-package
+spec:
+  policyName: uds-quarantine-suspend-package
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
   name: uds-quarantine-suspend-policy
 spec:
   failurePolicy: Fail
@@ -26,18 +65,26 @@ spec:
         !(request.userInfo.username == '{{ include "quarantine.serviceAccount" . }}' &&
           has(request.dryRun) && request.dryRun &&
           has(object.metadata.name) && object.metadata.name == 'uds-quarantine-validation-probe')
+    - name: needs-suspension
+      expression: >
+        !has(object.spec.podSelector.matchExpressions) ||
+        !(object.spec.podSelector.matchExpressions.exists(e,
+            e.key == 'quarantine.uds.dev/suspended' && e.operator == 'In') &&
+          object.spec.podSelector.matchExpressions.exists(e,
+            e.key == 'quarantine.uds.dev/suspended' && e.operator == 'NotIn'))
   mutations:
+    # Dynamic maps avoid k3s typed-object admission failures.
     - patchType: JSONPatch
       jsonPatch:
         expression: >
-          [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions", value:
-            (has(object.spec.podSelector.matchExpressions)
-              ? object.spec.podSelector.matchExpressions.filter(e, e.key != 'quarantine.uds.dev/suspended')
-                  .map(e, Object.spec.podSelector.matchExpressions{key: e.key, operator: e.operator,
-                    values: has(e.values) ? e.values : []})
-              : [])
-            + [Object.spec.podSelector.matchExpressions{key: 'quarantine.uds.dev/suspended', operator: 'In', values: [namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']]},
-               Object.spec.podSelector.matchExpressions{key: 'quarantine.uds.dev/suspended', operator: 'NotIn', values: [namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']]}]}]
+          has(object.spec.podSelector.matchExpressions)
+            ? [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions/-", value:
+                 {'key': dyn('quarantine.uds.dev/suspended'), 'operator': dyn('In'), 'values': dyn([namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']])}},
+               JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions/-", value:
+                 {'key': dyn('quarantine.uds.dev/suspended'), 'operator': dyn('NotIn'), 'values': dyn([namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']])}}]
+            : [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions", value:
+                 [{'key': dyn('quarantine.uds.dev/suspended'), 'operator': dyn('In'), 'values': dyn([namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']])},
+                  {'key': dyn('quarantine.uds.dev/suspended'), 'operator': dyn('NotIn'), 'values': dyn([namespaceObject.metadata.labels['quarantine.uds.dev/quarantine']])}]}]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding
@@ -101,6 +148,8 @@ spec:
   variables:
     - name: key
       expression: "'quarantine.uds.dev/quarantine'"
+    - name: recoveryKey
+      expression: "'quarantine.uds.dev/recovery'"
     - name: marker
       expression: >
         has(object.metadata.labels) && variables.key in object.metadata.labels
@@ -109,20 +158,28 @@ spec:
       expression: >
         oldObject != null && has(oldObject.metadata.labels) && variables.key in oldObject.metadata.labels
         ? [oldObject.metadata.labels[variables.key]] : []
+    - name: recovery
+      expression: >
+        has(object.metadata.labels) && variables.recoveryKey in object.metadata.labels
+        ? [object.metadata.labels[variables.recoveryKey]] : []
+    - name: previousRecovery
+      expression: >
+        oldObject != null && has(oldObject.metadata.labels) && variables.recoveryKey in oldObject.metadata.labels
+        ? [oldObject.metadata.labels[variables.recoveryKey]] : []
     - name: labels
       expression: 'has(object.metadata.labels) ? object.metadata.labels : {}'
     - name: oldLabels
       expression: 'oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}'
   validations:
     - expression: >
-        variables.marker == variables.previous ||
+        (variables.marker == variables.previous && variables.recovery == variables.previousRecovery) ||
         request.userInfo.username == '{{ include "quarantine.serviceAccount" . }}'
-      message: the quarantine namespace marker is owned by uds-quarantine
+      message: the quarantine namespace state is owned by uds-quarantine
     - expression: >
         request.userInfo.username != '{{ include "quarantine.serviceAccount" . }}' ||
         (request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '') &&
-         variables.labels.filter(k, k != variables.key).all(k, k in variables.oldLabels && variables.labels[k] == variables.oldLabels[k]) &&
-         variables.oldLabels.filter(k, k != variables.key).all(k, k in variables.labels) &&
+         variables.labels.filter(k, k != variables.key && k != variables.recoveryKey).all(k, k in variables.oldLabels && variables.labels[k] == variables.oldLabels[k]) &&
+         variables.oldLabels.filter(k, k != variables.key && k != variables.recoveryKey).all(k, k in variables.labels) &&
          object.spec == oldObject.spec && object.status == oldObject.status &&
          object.metadata.?annotations == oldObject.metadata.?annotations &&
          object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
@@ -235,7 +292,41 @@ metadata:
 spec:
   policyName: uds-quarantine-protect-policy
   validationActions: [Deny]
-
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: uds-quarantine-protect-authorization
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["security.istio.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["authorizationpolicies"]
+        scope: Namespaced
+  variables:
+    - name: name
+      expression: 'object == null ? oldObject.metadata.name : object.metadata.name'
+    - name: marker
+      expression: >
+        namespaceObject != null && has(namespaceObject.metadata.labels) &&
+        'quarantine.uds.dev/quarantine' in namespaceObject.metadata.labels
+    - name: actor
+      expression: "request.userInfo.username == '{{ include "quarantine.serviceAccount" . }}'"
+  validations:
+    - expression: >
+        !variables.marker || variables.name != 'uds-quarantine-deny' || variables.actor
+      message: the quarantine deny AuthorizationPolicy is owned by uds-quarantine
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: uds-quarantine-protect-authorization
+spec:
+  policyName: uds-quarantine-protect-authorization
+  validationActions: [Deny]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
@@ -262,13 +353,14 @@ spec:
         has(oldObject.spec.podSelector.matchExpressions) &&
         oldObject.spec.podSelector.matchExpressions.exists(e, e.key == 'quarantine.uds.dev/suspended')
   mutations:
+    # Dynamic maps avoid k3s typed-object admission failures.
     - patchType: JSONPatch
       jsonPatch:
         expression: >
           [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions", value:
             object.spec.podSelector.matchExpressions.filter(e, e.key != 'quarantine.uds.dev/suspended')
-              .map(e, Object.spec.podSelector.matchExpressions{key: e.key, operator: e.operator,
-                values: has(e.values) ? e.values : []})}]
+              .map(e, {'key': dyn(e.key), 'operator': dyn(e.operator),
+                'values': dyn(has(e.values) ? e.values : [])})}]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding

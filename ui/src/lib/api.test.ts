@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { listPackages, setQuarantine, singleRefresh, validReason, type PackageRow } from './api'
+import { listPackages, packageAction, setQuarantine, singleRefresh, validReason, type PackageRow } from './api'
 
 const row: PackageRow = {
   namespace: 'fixture', package: 'app', namespaceUID: 'namespace-uid', packageUID: 'package-uid',
@@ -52,4 +52,12 @@ it('counts reason length in Unicode code points', () => {
   expect(validReason('🦄'.repeat(256))).toBe(true)
   expect(validReason('🦄'.repeat(257))).toBe(false)
   expect(validReason('line\nbreak')).toBe(false)
+})
+
+it('uses explicit recovery actions for contained and error states', () => {
+  expect(packageAction(row)).toEqual({ quarantine: true, label: 'Quarantine' })
+  expect(packageAction({ ...row, quarantine: true, phase: 'Policies applied' }))
+    .toEqual({ quarantine: false, label: 'Recover' })
+  expect(packageAction({ ...row, phase: 'Error' }))
+    .toEqual({ quarantine: false, label: 'Recover' })
 })

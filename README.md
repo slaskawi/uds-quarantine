@@ -1,99 +1,81 @@
 # UDS Quarantine
 
-**Quarantine does not cut all connections.** It does not guarantee termination of established TCP connections, including those used for HTTP keep-alive. In an Istio ambient test, a TCP connection opened before quarantine received an HTTP 200 response afterward. Two new HTTP requests on separate application TCP connections also succeeded over the same pre-existing HBONE tunnel. Fresh mesh transports to and from a cold peer failed.
+UDS Quarantine provides automated containment and explicit recovery for UDS application packages.
+It consumes Falco `PolicyReport` findings, suspends the affected `Package`, applies namespace-wide
+Istio and NetworkPolicy denies, and exposes an authenticated admin UI for manual decisions.
 
-Quarantine suspends a discovered UDS application package's namespace NetworkPolicy allows. Workloads keep running. Core components and system namespaces are excluded by default. NetworkPolicy propagation is asynchronous, and **Policies applied** describes API state.
+Containment does not restart workloads. It preserves live Pods for investigation while preventing
+UDS package reconciliation or a package redeploy from removing the quarantine.
 
-## Install v0.0.1
+## Requirements
 
-Use `kubectl` 1.36 or later and UDS CLI 0.43.0 with a context that can deploy to an existing UDS Core cluster initialized for Zarf. Kubernetes 1.36 or later, stable `admissionregistration.k8s.io/v1` `MutatingAdmissionPolicy` and `ValidatingAdmissionPolicy` APIs, and a working NetworkPolicy provider are required. The default configuration uses Core's Admin Gateway, authservice, and Falco. The Zarf package contains the chart and image. Deployment works without a source checkout, Go, Node.js, or Docker. [UDS CLI 0.43.0](https://github.com/defenseunicorns/uds-cli/releases/tag/v0.43.0)
+- Kubernetes 1.36 or later with `admissionregistration.k8s.io/v1` admission policies
+- UDS Core `feat/quarantine-support` at commit `deafc8d` or later
+- Falco with PolicyReport output and the `policyreports.wgpolicyk8s.io` CRD
+- Istio and a working Kubernetes NetworkPolicy provider
 
-Check your kubeconfig context. Set `ARCH` to match the cluster nodes (`amd64` or `arm64`) and `CORE_DOMAIN` to the domain configured in UDS Core.
+The controller discovers namespaces containing one enrolled UDS `Package`. Protected infrastructure
+namespaces are excluded. Applications must be enrolled with `eligiblePackages` entries in
+`namespace/package` form; the empty default enrolls nothing.
 
-```sh
-kubectl config current-context
-ARCH=amd64
-CORE_DOMAIN=uds.dev
-uds zarf package deploy "oci://ghcr.io/slaskawi/packages/uds-quarantine:0.0.1-${ARCH}" \
-  --architecture "$ARCH" --set-values "admin.domain=$CORE_DOMAIN" --confirm
-```
+## Develop and Deploy
 
-To deploy a local archive, download `zarf-package-uds-quarantine-<arch>-0.0.1.tar.zst` from the [v0.0.1 GitHub release](https://github.com/slaskawi/uds-quarantine/releases/tag/v0.0.1) and use its local path in place of the OCI reference.
+[`mise.toml`](mise.toml) pins the development toolchain. Docker is also required to build the
+controller image and local Zarf package. The commands below assume Mise is activated in the shell.
 
-Wait for the rollout and for UDS Core to report the current Package generation as Ready. Then print the Admin Gateway URL.
-
-```sh
-kubectl -n uds-quarantine rollout status deployment/uds-quarantine --timeout=120s &&
-generation=$(kubectl -n uds-quarantine get package.uds.dev/uds-quarantine -o jsonpath='{.metadata.generation}') &&
-kubectl -n uds-quarantine wait package.uds.dev/uds-quarantine \
-  --for="jsonpath={.status.observedGeneration}=$generation" --for='jsonpath={.status.phase}=Ready' --timeout=120s &&
-kubectl -n uds-quarantine get package.uds.dev uds-quarantine -o 'jsonpath=https://{.status.endpoints[0]}{"\n"}'
-```
-
-Open the printed URL (for example, `https://quarantine.admin.uds.dev`) and sign in as a member of `/UDS Core/Admin`.
-
-## Run from source
-
-Development requires mise 2026.12.2 or later. [`mise.toml`](mise.toml) pins Go, Node.js (with npm), the UDS CLI, golangci-lint, Helm, kubectl, jq, actionlint, and the GitHub CLI. Image builds, local packaging, and the demo also need the host Docker CLI and a running daemon.
-
-Install mise using the [installation guide](https://mise.jdx.dev/installing-mise.html). From the repository root, install the tools and list the Maru tasks.
+The default task clones the pinned UDS Core revision into the ignored `uds-core/` directory, prepares
+slim-dev and Falco, runs a disconnected Zarf dev deploy, exercises containment and recovery, and
+checks each transition while retaining reusable labeled fixture namespaces:
 
 ```sh
 mise install
-mise exec -- uds run --list
+uds run
 ```
 
-In a [mise-activated shell](https://mise.jdx.dev/shell-setup.html), run the same commands without the `mise exec --` prefix. Maru (`uds run`) remains the project task runner.
+The published slim-dev bundle does not yet include the required Package suspension behavior.
+`uds run setup-core` is also available independently for focused Core setup.
 
-Install with a domain that matches UDS Core. Application packages are discovered automatically. Set `DEMO_ELIGIBLE_PACKAGES` to an array of namespace/name pairs to narrow the scope.
+For focused iteration against an already prepared cluster:
 
 ```sh
-mise exec -- uds run demo --set KUBE_CONTEXT=k3d-uds
+uds run lint
+uds run validate
+DEMO_ELIGIBLE_PACKAGES='["example/app"]' \
+  uds run demo --set KUBE_CONTEXT=k3d-uds
 ```
 
-Open the Admin Gateway URL printed by the task, sign in with `/UDS Core/Admin`, and choose **Quarantine** or **Unquarantine**. Enter a reason and check the package status.
+The demo prints the Admin Gateway URL. Open it, sign in as a member of `/UDS Core/Admin`, and use
+**Quarantine** or **Recover** with an incident reason.
 
-The wrapper accepts an authenticated session cookie jar or a signed bearer token for the `uds-quarantine` client. Use an HTTPS URL with a trusted certificate. For a private CA, set `CURL_CA_BUNDLE` to the CA file.
+The CLI wrapper accepts either a protected cookie jar or a signed bearer token for the
+`uds-quarantine` client:
 
 ```sh
 export QUARANTINE_URL=https://quarantine.admin.uds.dev
 export QUARANTINE_REASON='Investigating a runtime alert'
-mise exec -- ./quarantine on example/example
-QUARANTINE_REASON='Incident reviewed' mise exec -- ./quarantine off example/example
-mise exec -- uds run quarantine --set MODE=on --set TARGET=example/example
+./quarantine on example/example
+
+QUARANTINE_REASON='Recovery approved' ./quarantine off example/example
 ```
 
-Set `QUARANTINE_COOKIE_JAR` to the path of a protected curl-compatible cookie jar for the Admin Gateway session, or supply `QUARANTINE_TOKEN` through the environment. The command waits for HTTP 202. Policy reconciliation continues asynchronously. Requests pin the observed incident revision. If another decision changed it, reload before submitting again.
+Set `QUARANTINE_COOKIE_JAR` or `QUARANTINE_TOKEN` before using the wrapper. Requests pin the
+displayed incident revision so a stale response cannot release a newer quarantine.
 
-`uds run setup-falco` checks the existing Falco ConfigMap, running DaemonSet sources, and a sample of timestamped Pod logs. It requires read access and works without installing UDS Quarantine.
+## Recovery
 
-## Build and check
+Recovery is manual. The controller marks the namespace as recovering, removes its Package
+suspension, and waits for UDS Core to reconcile the current Package generation. NetworkPolicy
+allows remain suspended and the Istio deny remains active during that reconciliation. The
+controller then restores the preserved NetworkPolicies and removes its deny resources.
 
-```sh
-mise exec -- uds run lint
-mise exec -- uds run build-image
-mise exec -- ./scripts/tasks build-package
-mise exec -- helm lint charts/quarantine --kube-version 1.37.2
-```
+Recovery does not restart Pods or validate persistent data, credentials, dependencies, or root
+cause remediation. Complete those checks out of band before authorizing recovery.
 
-`uds run publish-image` pushes a separately tagged 24-hour test image to ttl.sh. `uds run release --set REF=main --set VERSION=0.1.0` dispatches the release workflow. The workflow tests the change, builds Linux amd64 and arm64 assets, and publishes versioned images, Helm and Zarf packages, and a GitHub Release. Publication reserves the version tag first. A failed partial publication keeps that version reserved.
+## Limits
 
-## Tested scenarios
-
-Live checks used pre-release development builds in single-node arm64 `k3d-uds` with Kubernetes v1.37.2+k3s1, UDS Core v1.16.0 and Istio ambient 1.32.0. The December 13, 2026 tests used disposable application packages `ks-fixture-a/app` and `ks-fixture-b/app`.
-
-| Evidence | Scenario | Result |
-| --- | --- | --- |
-| Live | Established TCP and warm HBONE | The held TCP socket received HTTP 200 after **Policies applied**. Two new application TCP connections also returned HTTP 200 over the same established HBONE tunnel. |
-| Live | Fresh ingress, egress, and release | Fresh transports to and from a new peer with a verified listener failed during quarantine. Both directions returned HTTP 200 after release. The original fixture pods kept their UIDs and restart counts. [Lifecycle check](scripts/test-live) |
-| Live | Core reconciliation and admission | Default DNS and newly reconciled allows stayed suspended after Core observed the edited Package generation and reported **Ready**. Admission rejected marker and guard removal by a non-controller caller in dry runs. The controller recreated the guard after an authorized removal. |
-| Live | Policy edits during quarantine | Release preserved the edited Core policy's UID and rules and the third-party policy edits. The existing server-side apply manager could edit its selector after release without forcing ownership. |
-| Live | Automatic Falco quarantine | A benign `Terminal shell in container` alert quarantined fixture B, which was then released. The decision used the authenticated CRI publication timestamp and live target identity. Falco detection time lagged publication by more than 27 hours. Replay ordering assumes synchronized controller and node clocks. |
-| Live | Admin UI and authentication | A signed-in admin quarantined and released fixture A with reasons. The UI showed both **Pending** transitions and **Policies applied**, while fixture B stayed **Released**. Anonymous UI and API requests redirected to login (HTTP 302), an invalid bearer token returned HTTP 401, and Keycloak discovery returned HTTP 200. |
-| Release | v0.0.1 artifacts | Anonymous GHCR pulls succeeded for both Zarf packages and the digest-pinned Helm chart. Anonymous manifest inspection confirmed the linux/amd64 and linux/arm64 image index. Both unsigned Zarf release archives passed checksum, package inspection, and custom-domain render checks. [Release workflow](https://github.com/slaskawi/uds-quarantine/actions/runs/49150689772) |
-
-Unit tests cover protected discovery, state conflicts and scoped restoration, admin authentication and request validation, CA and key rotation, UI polling, and Falco freshness and identity. Hosted CI at `73a1eac` passed Go lint and race tests, UI checks and build, and Helm and Zarf validation. [GitHub Actions CI](https://github.com/slaskawi/uds-quarantine/actions/runs/49150235143)
-
-Packet tests used in-cluster fixture paths. External Internet egress and Tenant Gateway ingress were outside their scope. Standalone TCP keep-alive probes, HTTP keep-alive reuse, WebSockets, long-running downloads or streams, UDP, SCTP, host-network traffic, multi-node clusters, and other providers were untested. Authenticated CLI mutation, amd64 runtime, and deployment of v0.0.1 to a cluster were also untested. Kubernetes host, loopback and protocol limitations still apply.
+NetworkPolicy and Istio enforcement converge asynchronously. Existing TCP connections and ambient
+HBONE tunnels may remain usable until the provider or mesh closes them. Host-network traffic,
+node-local traffic, loopback, and provider-specific protocols retain their Kubernetes limitations.
+Verify containment from an approved fresh probe when packet-level evidence is required.
 
 [Architecture and security](docs/architecture.md) · [Configuration and operations](docs/operations.md)

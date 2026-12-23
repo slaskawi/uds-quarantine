@@ -20,7 +20,6 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 )
 
 func get(key, fallback string) string {
@@ -48,36 +47,15 @@ func httpsURL(value string) (*url.URL, error) {
 }
 
 func run(ctx context.Context, args []string) error {
-	setup := len(args) == 1 && args[0] == "setup-falco"
-	if len(args) != 0 && !setup {
-		return errors.New("usage: quarantine [setup-falco]")
+	if len(args) != 0 {
+		return errors.New("usage: quarantine")
 	}
 	cfg, err := rest.InClusterConfig()
-	if setup {
-		cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-			clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{
-				CurrentContext: os.Getenv("KUBE_CONTEXT"),
-			}).ClientConfig()
-	}
 	if err != nil {
 		return err
 	}
 	kube, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return err
-	}
-	source := falco.Source{
-		Kube: kube, Namespace: get("FALCO_NAMESPACE", "falco"), DaemonSet: get("FALCO_DAEMONSET", "falco"),
-		Container: get("FALCO_CONTAINER", "falco"), ConfigMap: get("FALCO_CONFIGMAP", "falco"),
-	}
-	if setup {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		count, err := source.Validate(ctx)
-		if err == nil {
-			fmt.Printf("Falco ConfigMap enables JSON stdout with output_fields. Running log sources: %d.\n", count)
-			fmt.Println("The consumer checks the Kubernetes log timestamp and live pod and container identity.")
-		}
 		return err
 	}
 	origin, err := httpsURL(os.Getenv("ADMIN_ORIGIN"))
@@ -110,18 +88,26 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	store := &quarantine.Store{Kube: kube, Dynamic: dynamicClient, Namespace: namespace, FalcoNamespace: source.Namespace, Eligible: eligible}
+	store := &quarantine.Store{Kube: kube, Dynamic: dynamicClient, Namespace: namespace, Eligible: eligible}
 	controller := quarantine.Controller{Store: store}
 	if get("FALCO_ENABLED", "true") == "true" {
+		severities, err := jsonList("FALCO_SEVERITIES")
+		if err != nil {
+			return err
+		}
 		rules, err := jsonList("FALCO_RULES")
 		if err != nil {
 			return err
 		}
-		filter, err := falco.NewFilter(get("FALCO_PRIORITY", "debug"), rules)
-		if err != nil {
+		source := falco.Source{Dynamic: dynamicClient, Severities: severities, Rules: rules}
+		if err := source.Validate(); err != nil {
 			return err
 		}
-		go source.Run(ctx, store, filter)
+		go func() {
+			if err := source.Run(ctx, store); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("Falco PolicyReport source stopped", "error", err)
+			}
+		}()
 	}
 	api := admin.API{
 		Store: store, Origin: origin, TokenHeader: get("OIDC_TOKEN_HEADER", "Authorization"),

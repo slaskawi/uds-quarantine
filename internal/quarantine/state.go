@@ -25,11 +25,12 @@ import (
 )
 
 var (
-	Packages    = schema.GroupVersionResource{Group: "uds.dev", Version: "v1alpha1", Resource: "packages"}
-	Quarantines = schema.GroupVersionResource{Group: "quarantine.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
-	ErrTarget   = errors.New("package is missing, ineligible, or its identity changed")
-	ErrConflict = errors.New("quarantine belongs to a previous package identity")
-	ErrRevision = errors.New("quarantine changed since it was loaded")
+	Packages              = schema.GroupVersionResource{Group: "uds.dev", Version: "v1alpha1", Resource: "packages"}
+	Quarantines           = schema.GroupVersionResource{Group: "quarantine.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
+	AuthorizationPolicies = schema.GroupVersionResource{Group: "security.istio.io", Version: "v1", Resource: "authorizationpolicies"}
+	ErrTarget             = errors.New("package is missing, ineligible, or its identity changed")
+	ErrConflict           = errors.New("quarantine belongs to a previous package identity")
+	ErrRevision           = errors.New("quarantine changed since it was loaded")
 )
 
 type Target struct {
@@ -74,13 +75,12 @@ type Row struct {
 }
 
 type Store struct {
-	initWrite      sync.Once
-	writeGate      chan struct{}
-	Kube           kubernetes.Interface
-	Dynamic        dynamic.Interface
-	Namespace      string
-	FalcoNamespace string
-	Eligible       map[string]string
+	initWrite sync.Once
+	writeGate chan struct{}
+	Kube      kubernetes.Interface
+	Dynamic   dynamic.Interface
+	Namespace string
+	Eligible  map[string]string
 }
 
 func (s *Store) lock(ctx context.Context) error {
@@ -109,8 +109,7 @@ func Protected(namespace, self string) bool {
 	switch namespace {
 	case self, "default", "authservice", "envoy-default-gateway", "envoy-gateway-system", "falco", "grafana",
 		"istio-admin-gateway", "istio-egress-ambient", "istio-egress-gateway", "istio-passthrough-gateway",
-		"istio-system", "istio-tenant-gateway",
-		"keycloak", "loki", "metrics-server", "monitoring", "pepr-system", "prometheus-stack",
+		"istio-system", "istio-tenant-gateway", "loki", "metrics-server", "monitoring", "pepr-system", "prometheus-stack",
 		"uds-crds", "uds-dev-stack", "uds-policy-exemptions", "uds-portal", "vector", "velero", "zarf":
 		return true
 	}
@@ -134,14 +133,14 @@ func ParseEligible(entries []string, self string) (map[string]string, error) {
 func (s *Store) targetFor(ns *corev1.Namespace, pkg *unstructured.Unstructured) (Target, error) {
 	if s.protectedNamespace(ns.Name) || protectedOwner(ns.Labels) ||
 		ns.DeletionTimestamp != nil || pkg.GetDeletionTimestamp() != nil ||
-		(len(s.Eligible) != 0 && s.Eligible[ns.Name] != pkg.GetName()) {
+		s.Eligible[ns.Name] != pkg.GetName() {
 		return Target{}, ErrTarget
 	}
 	return Target{Namespace: ns.Name, Package: pkg.GetName(), PackageUID: pkg.GetUID(), NamespaceUID: ns.UID}, nil
 }
 
 func (s *Store) protectedNamespace(namespace string) bool {
-	return namespace == s.FalcoNamespace || Protected(namespace, s.Namespace)
+	return Protected(namespace, s.Namespace)
 }
 
 func protectedOwner(labels map[string]string) bool {
@@ -155,7 +154,7 @@ func protectedOwner(labels map[string]string) bool {
 
 // An empty name resolves the only Package in a named namespace for a Falco alert.
 func (s *Store) Resolve(ctx context.Context, namespace, name string) (Target, error) {
-	if s.protectedNamespace(namespace) || (len(s.Eligible) != 0 && s.Eligible[namespace] == "") {
+	if s.protectedNamespace(namespace) || s.Eligible[namespace] == "" {
 		return Target{}, ErrTarget
 	}
 	ns, err := s.Kube.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})

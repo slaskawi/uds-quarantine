@@ -101,7 +101,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		err := c.sync(op, key)
 		cancel()
 		switch {
-		case err == errAdmissionPending:
+		case errors.Is(err, errAdmissionPending), errors.Is(err, errPackagePending):
 			queue.Forget(key)
 			queue.AddAfter(key, time.Second)
 		case err != nil:
@@ -138,8 +138,10 @@ func (c *Controller) sync(ctx context.Context, key string) error {
 	phase, err := c.reconcile(ctx, state.GetUID(), spec)
 	next := Status{ObservedGeneration: state.GetGeneration(), Phase: phase}
 	switch {
-	case err == errAdmissionPending:
+	case errors.Is(err, errAdmissionPending):
 		next.Phase, next.Message = "Pending", "Waiting for native admission"
+	case errors.Is(err, errPackagePending):
+		next.Phase, next.Message = "Pending", "Waiting for Package reconciliation"
 	case err != nil:
 		next.Phase, next.Message = "Error", "Policy reconciliation failed. See operator logs."
 		if errors.Is(err, ErrTarget) || errors.Is(err, ErrConflict) {
@@ -184,6 +186,13 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 		if identityErr != nil && (marker == "" || protectedOwner(ns.Labels)) {
 			return "", identityErr
 		}
+		var packageErr error
+		if identityErr == nil {
+			packageErr = c.suspendPackage(ctx, spec.Target, owner)
+			if packageErr != nil && !errors.Is(packageErr, errPackagePending) {
+				return "", packageErr
+			}
+		}
 		if marker == "" {
 			existing, err := policies.Get(ctx, GuardName, metav1.GetOptions{})
 			if err == nil && !ownedGuard(existing, owner, spec.NamespaceUID) {
@@ -192,9 +201,12 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 			if err != nil && !apierrors.IsNotFound(err) {
 				return "", err
 			}
-			if err := c.changeMarker(ctx, ns, string(owner)); err != nil {
+			if err := c.changeNamespaceState(ctx, ns, string(owner), false); err != nil {
 				return "", err
 			}
+		}
+		if err := c.ensureDenyAuthorization(ctx, spec.Namespace, owner); err != nil {
+			return "", err
 		}
 		if err := checkAdmission(ctx, policies, owner, true); err != nil {
 			return "", err
@@ -229,11 +241,28 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 		if pending {
 			return "", errAdmissionPending
 		}
+		if packageErr != nil {
+			return "", packageErr
+		}
 		return "Policies applied", identityErr
 	}
 
+	if marker != "" && ns.Labels[RecoveryMarker] != "true" {
+		if err := c.changeNamespaceState(ctx, ns, string(owner), true); err != nil {
+			return "", err
+		}
+		return "", errPackagePending
+	}
 	if marker != "" {
-		if err := c.changeMarker(ctx, ns, ""); err != nil {
+		if err := c.ensureDenyAuthorization(ctx, spec.Namespace, owner); err != nil {
+			return "", err
+		}
+	}
+	if err := c.resumePackage(ctx, spec.Target, owner); err != nil {
+		return "", err
+	}
+	if marker != "" {
+		if err := c.changeNamespaceState(ctx, ns, "", false); err != nil {
 			return "", err
 		}
 	}
@@ -280,6 +309,9 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 				return "", err
 			}
 		}
+	}
+	if err := c.removeDenyAuthorization(ctx, spec.Namespace, owner); err != nil {
+		return "", err
 	}
 	return "Released", nil
 }

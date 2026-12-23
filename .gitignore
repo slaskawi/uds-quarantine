@@ -2,4 +2,5 @@
 /ui/node_modules/
 /ui/.svelte-kit/
 /ui/build/
+/uds-core/
 *.tar.zst

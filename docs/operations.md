@@ -1,41 +1,69 @@
-# Configuration and operations
+# Configuration and Operations
 
-Set Helm chart values directly or pass them in a Zarf values file. The package uses the existing UDS Core installation.
+Set chart values directly or provide a Zarf values file.
 
 | Value | Default | Purpose |
 | --- | --- | --- |
-| `kubeAPIPort` | `6443` | Kubernetes API target port for the UDS-generated egress policy. |
-| `eligiblePackages` | `[]` | Empty discovers all eligible application packages. Exact namespace/name pairs narrow the scope. Quarantine applies to every pod in the namespace. |
-| `admin.enabled` | `true` | Register the UDS Admin Gateway route and authservice client. |
+| `kubeAPIPort` | `6443` | Kubernetes API port allowed from the controller. |
+| `eligiblePackages` | `[]` | Exact `namespace/package` entries enrolled for containment. Empty enrolls nothing. |
+| `admin.enabled` | `true` | Register the Admin Gateway route and authservice client. |
 | `admin.host`, `admin.domain` | `quarantine`, `uds.dev` | Admin hostname and UDS domain. |
-| `admin.realm`, `admin.tokenHeader` | `uds`, `Authorization` | Keycloak realm and header carrying its signed bearer token. Match the Core authservice configuration. |
-| `admin.caConfigMap` | `uds-quarantine-ca` | Optional ConfigMap in the app namespace with `ca-bundle.pem` for private issuer CAs. Core creates the default ConfigMap when its CA bundle is populated. |
-| `admin.issuerDialAddress` | UDS tenant gateway service on port 443 | Internal address used for JWKS HTTPS. TLS still verifies the public Keycloak hostname using public roots and any configured issuer CA. |
-| `falco.enabled` | `true` | Follow the configured Falco logs when enabled. |
-| `falco.namespace`, `falco.daemonSet`, `falco.container`, `falco.configMap` | `falco` | Existing log source and ConfigMap. |
-| `falco.priority`, `falco.rules` | `debug`, `[]` | Minimum priority and optional exact rule names. An empty list accepts any matching syscall rule. |
+| `admin.realm`, `admin.tokenHeader` | `uds`, `Authorization` | Keycloak realm and bearer-token header. |
+| `admin.caConfigMap` | `uds-quarantine-ca` | Optional issuer CA bundle ConfigMap containing `ca-bundle.pem`. |
+| `admin.issuerDialAddress` | Tenant Gateway service on port 443 | Internal JWKS connection address; TLS verifies the public issuer name. |
+| `falco.enabled` | `true` | Consume Falco PolicyReports. |
+| `falco.severities` | `[critical, high]` | Blocking result severities. |
+| `falco.rules` | `[]` | Optional exact Falco rule allowlist. Empty accepts every blocking rule. |
 
-Discovery excludes Kubernetes, Istio, and UDS system namespaces, the configured Falco namespace, and UDS Quarantine. A `zarf.dev/package` owner of `core` or any known Core layer on the namespace also excludes it.
+Keycloak enrollment requires Kubernetes-based recovery because containment also makes its login
+service unavailable.
 
-For an installation that must avoid restarting the shared authservice, run the demo with `--set DEMO_ADMIN_ENABLED=false`. This creates no public admin URL. Standard Core v1.16 authservice registration changes the shared Deployment checksum and rolls its pods.
+The Falco installation must create namespaced `wgpolicyk8s.io/v1alpha2` PolicyReports. Report names
+are not significant; results are identified by `source: Falco`.
 
-`setup-falco` compares recent syscall detection times with Kubernetes log publication times when samples are available. It reports clock differences. The live consumer rejects records published more than one minute ago and records published before its startup.
-
-## Inspect and recover
+## Inspect
 
 ```sh
 kubectl -n uds-quarantine get quarantines
 kubectl -n uds-quarantine logs deploy/uds-quarantine
-kubectl -n example get networkpolicies
+kubectl -n example get package,networkpolicy,authorizationpolicy
+kubectl -n example get policyreport -o yaml
 ```
 
-- **Pending** means the desired state has changed or native admission is still converging.
-- **Policies applied** describes API state. Verify fresh connections from an approved probe when packet evidence is needed.
-- **Error** means reconciliation hit a conflict, an identity change, or an API failure. Check the operator log and current object UIDs. The controller retries failed work. Reload the package view before confirming a decision after an incident revision conflict.
-- **Released** means the controller removed its suspension terms and guard.
+- **Pending** means admission or Package reconciliation is still converging.
+- **Policies applied** means the controller observed suspended Package reconciliation and installed
+  the containment resources.
+- **Error** indicates an identity conflict or Kubernetes API failure. Containment remains durable
+  when its namespace marker exists, and reconciliation retries.
+- **Released** means Package reconciliation is Ready and quarantine-owned controls were removed.
 
-Reserve the `quarantine.uds.dev/quarantine` namespace label, the `quarantine.uds.dev/suspended` selector key, and the `uds-quarantine-deny` policy name for the operator. Keep native admission installed while any quarantine exists. Release active states before removing eligible entries or uninstalling the chart. If the state is deleted out of band, the lock persists. Treat an orphaned marker as a cluster-admin recovery incident and identify policy ownership before making any changes.
+Reserve these names for the controller:
 
-## Live verification
+- Namespace labels `quarantine.uds.dev/quarantine` and `quarantine.uds.dev/recovery`
+- Package annotation `quarantine.uds.dev/suspend-owner`
+- NetworkPolicy selector key `quarantine.uds.dev/suspended`
+- NetworkPolicy and AuthorizationPolicy name `uds-quarantine-deny`
 
-`scripts/test-live setup` creates two disposable application packages in an existing k3d UDS cluster. Run the demo against the existing cluster. Run `scripts/test-live check` to exercise admission, fresh ingress and egress, and restoration. A fresh peer is created after quarantine so the test cannot reuse a mesh tunnel established during the baseline. The check can run repeatedly using the same baseline workloads and quarantine record.
+Release active states before uninstalling the chart. An orphaned namespace marker is a
+cluster-administrator recovery condition; inspect the Quarantine UID and owned deny resources
+before changing it.
+
+## Validate
+
+```sh
+uds run
+```
+
+The default task prepares the pinned Core and Falco installation, builds the image, runs a
+disconnected Zarf dev deploy, exercises fixture network containment and recovery, then validates a
+real Falco-triggered Keycloak containment and manual release. Fixture namespaces persist between
+runs while transient test resources are reset. Each stage is also available as a named task or
+`scripts/test-live` command for focused troubleshooting.
+
+Run the source and chart checks independently when a cluster is not available:
+
+```sh
+uds run lint
+helm lint charts/quarantine --kube-version 1.37.2
+uds zarf dev lint .
+```

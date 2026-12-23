@@ -1,4 +1,6 @@
 variables:
+  - name: CORE_REF
+    default: deafc8d36ee7ae504fe6060931f9ce0f47b2f59b
   - name: MODE
   - name: TARGET
   - name: VERSION
@@ -12,10 +14,50 @@ variables:
     default: uds.dev
 
 tasks:
+  - name: default
+    description: Deploy, exercise containment and recovery, and verify cleanup
+    actions:
+      - description: Prepare the pinned UDS Core test cluster and Falco
+        task: setup-core
+      - description: Check the cluster prerequisites
+        cmd: ./scripts/test-live preflight
+      - description: Build and deploy the test package
+        task: deploy-test
+      - description: Check the deployed operator
+        cmd: ./scripts/test-live deployed
+      - description: Reset reusable test fixture state
+        cmd: ./scripts/test-live cleanup
+      - description: Create and check the test workloads
+        cmd: ./scripts/test-live setup
+      - description: Exercise quarantine and recovery
+        cmd: ./scripts/test-live check
+      - description: Check recovered resources and operator health
+        cmd: ./scripts/test-live recovered
+      - description: Exercise Falco containment and recovery for Keycloak
+        cmd: ./scripts/test-live keycloak
+      - description: Reset transient test resources
+        cmd: ./scripts/test-live cleanup
+      - description: Check operator health after cleanup
+        cmd: ./scripts/test-live deployed
+
   - name: lint
     description: Check Go formatting, lint, race tests, and UI
     actions:
       - cmd: ./scripts/tasks lint
+  - name: validate
+    description: Validate the Helm chart and Zarf package definition
+    actions:
+      - cmd: helm lint charts/quarantine --kube-version 1.37.2
+      - cmd: uds zarf dev lint .
+  - name: setup-core
+    description: Prepare the pinned UDS Core and Falco test dependency
+    actions:
+      - cmd: CORE_REF="${CORE_REF}" ./scripts/core
+  - name: deploy-test
+    description: Build and dev deploy UDS Quarantine with the lifecycle fixtures enrolled
+    actions:
+      - task: build-image
+      - cmd: ./scripts/dev-deploy
   - name: build-image
     description: Build the local application image
     actions:
@@ -32,10 +74,6 @@ tasks:
     description: Request quarantine on or off through the admin API
     actions:
       - cmd: ./scripts/tasks quarantine
-  - name: setup-falco
-    description: Read-only validation of the configured Falco log sources
-    actions:
-      - cmd: go run ./cmd/quarantine setup-falco
   - name: release
     description: Dispatch the GitHub release workflow with a version and ref
     actions:

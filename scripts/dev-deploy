@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+context=${KUBE_CONTEXT:-k3d-uds}
+kubeconfig_dir=$(mktemp -d)
+trap 'rm -rf -- "$kubeconfig_dir"' EXIT
+
+(umask 077
+  kubectl --context "$context" config view --minify --flatten --raw >"$kubeconfig_dir/config")
+KUBECONFIG="$kubeconfig_dir/config" uds zarf dev deploy . --connected=false \
+  --components uds-quarantine --values tests/lifecycle-values.yaml

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: uds-quarantine
-description: NetworkPolicy quarantine for UDS application packages
+description: Automated containment and recovery for UDS application packages
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

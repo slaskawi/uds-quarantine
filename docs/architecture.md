@@ -1,23 +1,55 @@
-# Architecture and security
+# Architecture and Security
 
-## Quarantine
+## Control Flow
 
-One UDS Package owns networking policy for a namespace. Discovery excludes system namespaces and namespaces with a verified Core Zarf owner label. An optional namespace/name list narrows the discovered set. An admin request or a validated Falco alert records desired state in a `Quarantine` resource named for the namespace UID. The record pins both namespace and Package UIDs. Shared informers enqueue state, Namespace, and NetworkPolicy changes. Reconciliation reads current objects and uses resource versions for updates. The chart runs one controller replica with Recreate updates.
+The controller discovers eligible UDS Packages and stores each decision in a `Quarantine` resource
+in its own namespace. The resource pins the namespace and Package UIDs, desired state, reason, and
+request time. Manual decisions also pin the displayed resource revision.
 
-For quarantine, the controller marks the namespace with the state UID and checks admission. It creates a policy that selects every pod and denies ingress and egress. Admission checks the guard against the current namespace UID and marker. Its Namespace owner reference lets garbage collection remove a stale guard if admission used a cached namespace. Native mutation uses that UID in contradictory `In` and `NotIn` pod-selector expressions on all policies with allow rules, including UDS default DNS. Native validation rejects allows without the contradictory expressions and protects the marker and guard. A dry-run admission probe checks both paths before the controller updates existing policies. New and updated policies retain their intended rules and selectors, including writes by the UDS Operator. Admission policies stay functional across controller restarts.
+A blocking Falco result from a namespaced `PolicyReport` requests quarantine for the sole eligible
+Package in that namespace. Results must use `source: Falco`, `result: fail`, an allowed severity,
+and a current timestamp. Result hashes are deduplicated in memory, and the persisted request time
+prevents an older finding from overriding a later manual recovery decision.
 
-Release removes the marker and waits for admission to observe the change. Mutating admission removes the suspension expressions during a no-op controller update, after the API server computes field ownership. The controller deletes only its owned deny policy using UID and resource-version preconditions. Edits and deletions to third-party policies are preserved. No snapshots are stored. Native object size limits still apply to the small additional selector terms. Reconciliation reports and retries conflicts and API failures. If the Package is replaced while a namespace is locked, the lock remains and the original state reports an identity error. Release that state before targeting the replacement.
+## Containment
 
-`Policies applied` means the operator observed the guard and disabled the allow rules it found. Admission caches, in-flight writes, and the NetworkPolicy provider converge asynchronously. **Existing Istio ambient HBONE tunnels can carry new HTTP requests after policy changes.** This occurred on k3d-uds. New HBONE transports between the quarantined pod and a fresh peer failed in both directions. Kubernetes NetworkPolicy has node traffic and loopback exceptions. Host-network pods and protocols outside TCP, UDP, and SCTP are provider-dependent. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/) · [Istio ambient NetworkPolicy](https://istio.io/latest/docs/ambient/usage/networkpolicy/).
+The controller labels the namespace with the Quarantine UID and sets these Package annotations:
 
-## Administration
+- `uds.dev/reconcile: suspended`
+- `quarantine.uds.dev/suspend-owner: <quarantine UID>`
 
-UDS creates the Admin Gateway route and authservice client. The Go application verifies each signed Keycloak token with the configured HTTPS Keycloak signing keys. It checks issuer, audience, expiry, authorized party, and exact `/UDS Core/Admin` membership. Mutations require the configured Origin and bounded JSON containing the selected package's current identity. The application uses verified token identity. Mutations require the incident revision displayed by the caller and record verified issuer and subject in the operator log. Signing keys refresh within one minute together with the CA bundle. An expired cache requires a successful HTTPS refresh. The chart has no LoadBalancer, NodePort, or tenant ingress for the app. Cluster administrators and the API server's admission configuration are part of the trust boundary.
+Native admission reapplies those annotations to Package creates and updates while the namespace is
+quarantined. UDS Core reports the Package as `Suspended` and performs no managed-resource
+reconciliation.
 
-The controller can read Namespace and NetworkPolicy changes cluster-wide. Automatic discovery requires cluster-wide namespace and NetworkPolicy write permissions for the service account. The controller checks application eligibility before starting a lock. It only changes the quarantine label, its own deny policy, and suspension selectors. RBAC permits deletion of only the named deny policy. The Falco log permissions are scoped to the configured source namespace. Admission restricts controller requests to marker changes, guard lifecycle, and suspension terms. Kubernetes administrators should restrict access to the controller service account and its state resources.
+The controller also creates a namespace-wide Istio `DENY` AuthorizationPolicy and a deny-all
+NetworkPolicy. Admission adds contradictory selector expressions to every NetworkPolicy with allow
+rules, including policies created while quarantine is active. Existing policy rules and ownership
+are preserved.
 
-## Falco
+## Recovery
 
-The controller follows Kubernetes logs from running pods owned by the configured Falco DaemonSet. Treat write and exec access to this workload and its namespace as quarantine authority. It accepts JSON syscall alerts from authenticated Pod logs with the selected priority and rules. The alert must contain a namespace, pod name, and a valid full container ID or Falco's 12-character ID prefix. The controller resolves the current pod UID from Kubernetes on the source node, checks any UID present in the alert, and requires one running container match that predates publication. Missing, stale, and ambiguous identity fields are ignored. Falco explains when runtime enrichment fields can be missing. [Falco field reference](https://falco.org/docs/reference/rules/supported-fields/) · [Falco missing fields](https://falco.org/docs/troubleshooting/missing-fields/).
+Recovery requires an authenticated manual decision. A recovery marker disables Package suspension
+admission while NetworkPolicy admission remains active. The controller removes its suspension
+annotations and waits for the Package to reach `Ready` at its current generation. It then removes
+the namespace markers, restores only its NetworkPolicy selector expressions, deletes its owned
+deny NetworkPolicy, and removes its Istio deny.
 
-Kubernetes prefixes each log record with the CRI publication timestamp. That timestamp must be after the process start and within one minute of the current time. The Falco payload time records detection. Receipt time and clock offsets have no role in freshness. The persisted publication watermark rejects a replay at or before the latest operator decision. Old stored log records retain their original publication timestamp. This ordering assumes synchronized controller and kubelet wall clocks. Future publication times are rejected and cross-node ordering within clock skew is uncertain. This model trusts Falco to publish live alerts and cannot establish how long a record was held before CRI publication. Log rotation, pod restarts, disruptions longer than the replay window, and oversized records can cause missed events. The controller never logs raw events. [Kubernetes CRI log reader](https://github.com/kubernetes/kubernetes/blob/v1.37.2/staging/src/k8s.io/cri-client/pkg/logs/logs.go)
+If the namespace or Package identity changes, the controller reports a conflict and retains
+containment. The guard and deny resources are UID-bound. Deleting state out of band leaves the
+namespace marker and containment in place for cluster-administrator recovery.
+
+## Trust Boundaries
+
+The Kubernetes and Falco infrastructure administrators are trusted. PolicyReport write access can
+request automatic containment. The controller service account can update eligible Packages,
+namespace labels, NetworkPolicies, and its AuthorizationPolicy; access to that account and the
+Quarantine resources must be restricted.
+
+The admin API is available only through the UDS Admin Gateway. It verifies Keycloak issuer,
+audience, expiry, authorized party, and exact `/UDS Core/Admin` membership. Mutations require the
+configured origin, current object identities, a bounded reason, and the current incident revision.
+
+Kubernetes NetworkPolicy is additive and provider-dependent. The admission guard is required so a
+new independently managed allow cannot bypass containment. Established connections may survive a
+policy change, so quarantine state proves desired API state rather than packet termination.

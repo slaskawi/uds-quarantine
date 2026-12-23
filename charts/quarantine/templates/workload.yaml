@@ -74,16 +74,8 @@ spec:
               value: {{ .Values.eligiblePackages | toJson | quote }}
             - name: FALCO_ENABLED
               value: {{ .Values.falco.enabled | quote }}
-            - name: FALCO_NAMESPACE
-              value: {{ .Values.falco.namespace | quote }}
-            - name: FALCO_DAEMONSET
-              value: {{ .Values.falco.daemonSet | quote }}
-            - name: FALCO_CONTAINER
-              value: {{ .Values.falco.container | quote }}
-            - name: FALCO_CONFIGMAP
-              value: {{ .Values.falco.configMap | quote }}
-            - name: FALCO_PRIORITY
-              value: {{ .Values.falco.priority | quote }}
+            - name: FALCO_SEVERITIES
+              value: {{ .Values.falco.severities | toJson | quote }}
             - name: FALCO_RULES
               value: {{ .Values.falco.rules | toJson | quote }}
           {{- if .Values.admin.enabled }}

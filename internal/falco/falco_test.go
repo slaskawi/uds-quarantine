@@ -2,144 +2,113 @@ package falco
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/slaskawi/uds-quarantine/internal/quarantine"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 )
 
-func TestEventIdentity(t *testing.T) {
+func TestReportEvents(t *testing.T) {
 	now := time.Now().UTC()
-	stamp := now.Add(-time.Second)
-	id := strings.Repeat("1234567890abcdef", 4)
-	filter, err := NewFilter("warning", []string{"Test rule"})
-	if err != nil {
-		t.Fatal(err)
+	result := map[string]any{
+		"source": "Falco", "result": "fail", "severity": "critical", "rule": "Drop and execute new binary in container",
+		"timestamp": map[string]any{"seconds": now.Add(-time.Second).Unix(), "nanos": int64(42)},
 	}
-	line, err := json.Marshal(map[string]any{
-		"time": stamp.Add(-7*time.Hour - 15*time.Minute), "priority": "Warning", "source": "syscall", "rule": "Test rule",
-		"output_fields": map[string]string{
-			"k8s.ns.name": "fixture", "k8s.pod.name": "web", "container.id": id[:12],
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	report := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "wgpolicyk8s.io/v1alpha2", "kind": "PolicyReport",
+		"metadata": map[string]any{"namespace": "fixture", "name": "falco-policy-report"},
+		"results":  []any{result},
+	}}
+
+	events, err := reportEvents(report, now, 5*time.Minute, []string{"critical", "high"}, nil)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events = %+v, %v", events, err)
 	}
-	if _, ok := parse(line, filter, now.Add(-time.Minute), now); ok {
-		t.Fatal("accepted a payload without a Kubernetes log timestamp")
-	}
-	line = append([]byte(stamp.Format(time.RFC3339Nano)+" "), line...)
-	e, ok := parse(line, filter, now.Add(-time.Minute), now)
-	if !ok || !e.PublishedAt.Equal(stamp) || e.Time.Equal(stamp) {
-		t.Fatal("publication and detection timestamps were not kept distinct")
-	}
-	if _, ok := parse(line, filter, now.Add(-time.Minute), now.Add(time.Minute)); ok {
-		t.Fatal("accepted stale event")
-	}
-	if _, ok := parse(line, filter, now.Add(-time.Minute), now.Add(-2*time.Second)); ok {
-		t.Fatal("accepted a future event")
-	}
-	if _, ok := parse(line, filter, now, now); ok {
-		t.Fatal("accepted event from before the stream start")
-	}
-	if _, ok := parse([]byte(strings.ReplaceAll(string(line), "Warning", "Notice")), filter, now.Add(-time.Minute), now); ok {
-		t.Fatal("accepted an event below minimum priority")
-	}
-	if _, ok := parse([]byte(strings.ReplaceAll(string(line), "Test rule", "Other rule")), filter, now.Add(-time.Minute), now); ok {
-		t.Fatal("accepted an unconfigured Falco rule")
+	if events[0].Namespace != "fixture" || events[0].Severity != "critical" ||
+		events[0].Rule != "Drop and execute new binary in container" || events[0].ID == "" {
+		t.Fatalf("unexpected event: %+v", events[0])
 	}
 
-	status := corev1.ContainerStatus{
-		ContainerID: "containerd://" + id, State: corev1.ContainerState{
-			Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(stamp.Add(-time.Minute))},
-		},
-	}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", CreationTimestamp: metav1.NewTime(stamp.Add(-time.Minute))},
-		Spec:       corev1.PodSpec{NodeName: "node-1"},
-		Status:     corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{status}},
-	}
-	if !matchesPod(e, pod, "node-1") || matchesPod(e, pod, "node-2") {
-		t.Fatal("matched identity incorrectly across nodes")
-	}
-	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, status)
-	if matchesPod(e, pod, "node-1") {
-		t.Fatal("accepted an ambiguous container prefix")
-	}
-	pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
-	e.Fields["k8s.pod.uid"] = json.RawMessage(`"previous-pod"`)
-	if matchesPod(e, pod, "node-1") {
-		t.Fatal("accepted a different pod UID")
-	}
-	delete(e.Fields, "k8s.pod.uid")
-	pod.Status.ContainerStatuses[0].State.Running.StartedAt = metav1.NewTime(now)
-	if matchesPod(e, pod, "node-1") {
-		t.Fatal("accepted a replacement container")
-	}
-}
-
-func TestValidateConfig(t *testing.T) {
-	const valid = "json_output: true\nstdout_output:\n  enabled: true\n"
-	if err := ValidateConfig(valid); err != nil {
-		t.Fatal(err)
-	}
-	for _, cfg := range []string{"", strings.Replace(valid, "enabled: true", "enabled: false", 1),
-		valid + "json_include_output_fields_property: false\n"} {
-		if err := ValidateConfig(cfg); err == nil {
-			t.Fatal("accepted unsupported output configuration")
-		}
-	}
-}
-
-func TestLogClockDiagnostic(t *testing.T) {
-	const prefix = "2026-12-12T20:55:01Z "
-	if got := clockSkew([]byte(prefix + `{"source":"syscall","time":"2026-12-12T13:40:01Z"}`)); got != 7*time.Hour+15*time.Minute {
-		t.Fatalf("clock skew = %s", got)
-	}
-}
-
-func TestFailedEventCanReplayWithinFreshnessWindow(t *testing.T) {
-	published := time.Now().Add(-time.Second)
-	record := published.Format(time.RFC3339Nano) +
-		` {"time":"2026-12-12T13:40:01Z","source":"syscall","priority":"Notice","rule":"Test",
-		"output_fields":{"k8s.ns.name":"fixture","k8s.pod.name":"web","container.id":"1234567890ab"}}`
-	record = strings.ReplaceAll(record, "\n", "") + "\n"
-	filter, err := NewFilter("debug", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, transient := range []error{
-		identityReadError(apierrors.NewServiceUnavailable("pod lookup unavailable")),
-		apierrors.NewServiceUnavailable("state write unavailable"),
+	for name, mutate := range map[string]func(map[string]any){
+		"stale":    func(value map[string]any) { value["timestamp"] = now.Add(-6 * time.Minute).Format(time.RFC3339Nano) },
+		"source":   func(value map[string]any) { value["source"] = "Kyverno" },
+		"outcome":  func(value map[string]any) { value["result"] = "pass" },
+		"severity": func(value map[string]any) { value["severity"] = "warning" },
+		"rule":     func(value map[string]any) { value["rule"] = "Different rule" },
 	} {
-		calls := 0
-		handle := func(_ context.Context, e event) error {
-			calls++
-			if !e.PublishedAt.Equal(published) {
-				t.Fatal("replay changed the event publication timestamp")
+		t.Run(name, func(t *testing.T) {
+			copy := make(map[string]any, len(result))
+			for key, value := range result {
+				copy[key] = value
 			}
-			if calls == 1 {
-				return transient
+			mutate(copy)
+			report.Object["results"] = []any{copy}
+			got, err := reportEvents(report, now, 5*time.Minute, []string{"critical"}, []string{"Drop and execute new binary in container"})
+			if err != nil || len(got) != 0 {
+				t.Fatalf("filtered events = %+v, %v", got, err)
 			}
-			return nil
-		}
-		since := published.Add(-time.Second)
-		if err := readEvents(context.Background(), strings.NewReader(record), filter, since, handle); !errors.Is(err, transient) {
-			t.Fatalf("stream did not return retryable error: %v", err)
-		}
-		if err := readEvents(context.Background(), strings.NewReader(record), filter, since, handle); err != nil || calls != 2 {
-			t.Fatalf("replayed stream = %v, handled %d times", err, calls)
-		}
+		})
 	}
-	missing := apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "missing")
-	if !errors.Is(identityReadError(missing), quarantine.ErrTarget) {
-		t.Fatal("missing pod was treated as a retryable failure")
+}
+
+func TestSourceValidation(t *testing.T) {
+	tests := []struct {
+		name       string
+		severities []string
+		rules      []string
+		wantErr    bool
+	}{
+		{name: "defaults"},
+		{name: "valid", severities: []string{"Critical", "high", "medium", "low", "info"}, rules: []string{"Drop and execute new binary"}},
+		{name: "unknown severity", severities: []string{"critcal"}, wantErr: true},
+		{name: "blank rule", rules: []string{" "}, wantErr: true},
+		{name: "control character in rule", rules: []string{"Drop\nBinary"}, wantErr: true},
+		{name: "padded rule", rules: []string{" Drop Binary"}, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			source := Source{Severities: test.severities, Rules: test.rules}
+			err := source.Validate()
+			if (err != nil) != test.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, test.wantErr)
+			}
+			if err == nil && !slices.Contains(source.Severities, "critical") {
+				t.Fatalf("normalized severities = %v", source.Severities)
+			}
+		})
+	}
+}
+
+func TestHandleCreatesQuarantineIntent(t *testing.T) {
+	pkg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "uds.dev/v1alpha1", "kind": "Package",
+		"metadata": map[string]any{"namespace": "fixture", "name": "app", "uid": "package-uid"},
+	}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "namespace-uid"}}
+	store := &quarantine.Store{
+		Kube:      kubefake.NewSimpleClientset(ns),
+		Dynamic:   dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), pkg),
+		Namespace: "uds-quarantine", Eligible: map[string]string{"fixture": "app"},
+	}
+	finding := event{
+		ID: "event", Namespace: "fixture", Rule: "Test rule", Severity: "critical", PublishedAt: time.Now().Add(-time.Second),
+	}
+	if err := handle(context.Background(), store, finding); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.States().Get(context.Background(), "namespace-uid", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, _, err := quarantine.Decode(state)
+	if err != nil || !spec.Quarantine || spec.Reason != "Falco critical: Test rule" {
+		t.Fatalf("state = %+v, %v", spec, err)
 	}
 }

@@ -1,6 +1,6 @@
-image: uds-quarantine:0.1.0
+image: localhost/uds-quarantine:0.1.0
 
-# Empty discovers applications. Set exact namespace/package entries to narrow the scope.
+# Exact namespace/package entries enrolled for quarantine. Empty disables enrollment.
 eligiblePackages: []
 
 # Target port used by the cluster Kubernetes API endpoint.
@@ -17,9 +17,5 @@ admin:
 
 falco:
   enabled: true
-  namespace: falco
-  daemonSet: falco
-  container: falco
-  configMap: falco
-  priority: debug
+  severities: [critical, high]
   rules: []

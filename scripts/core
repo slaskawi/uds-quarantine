@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+context=${KUBE_CONTEXT:-k3d-uds}
+cluster=${context#k3d-}
+repository=${CORE_REPOSITORY:-https://github.com/defenseunicorns/uds-core.git}
+ref=${CORE_REF:-deafc8d36ee7ae504fe6060931f9ce0f47b2f59b}
+checkout=uds-core
+k() { kubectl --context "$context" "$@"; }
+
+# The parent CLI injects PackageMod, which Core's pinned CLI predates.
+unset CLI_FEATURES
+
+prepare_checkout() {
+  if [[ ! -e "$checkout" ]]; then
+    git clone --branch feat/quarantine-support --single-branch "$repository" "$checkout"
+  elif [[ ! -d "$checkout/.git" ]]; then
+    printf '%s\n' "$checkout exists but is not a Git checkout." >&2
+    exit 1
+  fi
+
+  if ! git -C "$checkout" cat-file -e "$ref^{commit}" 2>/dev/null; then
+    git -C "$checkout" fetch origin "$ref"
+  fi
+  if [[ $(git -C "$checkout" rev-parse HEAD) != "$ref" ]]; then
+    if [[ -n $(git -C "$checkout" status --short) ]]; then
+      printf '%s\n' "$checkout has changes; restore it or remove it before changing the pinned Core revision." >&2
+      exit 1
+    fi
+    git -C "$checkout" checkout --detach "$ref"
+  fi
+}
+
+prepare_core_tools() {
+  local uds_binary
+  mise trust "$checkout/mise.toml"
+  (cd "$checkout" && mise install)
+  uds_binary=$(cd "$checkout" && mise which uds)
+  if [[ -e "$checkout/uds" || -L "$checkout/uds" ]]; then
+    printf '%s\n' "$checkout/uds already exists; refusing to replace it." >&2
+    exit 1
+  fi
+  ln -s "$uds_binary" "$checkout/uds"
+  trap 'rm -f -- "$checkout/uds"' EXIT
+}
+
+compatible_cluster() {
+  k get nodes >/dev/null 2>&1 &&
+    k get namespace istio-system >/dev/null 2>&1 &&
+    k get crd packages.uds.dev -o json 2>/dev/null | jq -e '
+      .spec.versions[] | select(.served) |
+      .schema.openAPIV3Schema.properties.status.properties.phase.enum | index("Suspended")
+    ' >/dev/null
+}
+
+validate_core() {
+  local namespace
+  for namespace in pepr-system istio-system istio-admin-gateway istio-tenant-gateway keycloak authservice; do
+    k -n "$namespace" wait pod --all --for=condition=Ready --timeout=180s
+  done
+
+  # Slim-dev uses a development certificate, so validate availability without trust enforcement.
+  curl --fail --insecure --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 \
+    --retry-max-time 180 --max-time 5 https://keycloak.admin.uds.dev/realms/uds >/dev/null
+  curl --fail --insecure --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 \
+    --retry-max-time 180 --max-time 5 https://sso.uds.dev/realms/uds >/dev/null
+}
+
+prepare_checkout
+prepare_core_tools
+if compatible_cluster; then
+  printf 'Reusing compatible cluster %s.\n' "$context"
+elif k3d cluster list -o json | jq -e --arg name "$cluster" 'any(.[]; .name == $name)' >/dev/null; then
+  printf 'Cluster %s exists but does not provide the required UDS Core suspension API.\n' "$cluster" >&2
+  exit 1
+else
+  (cd "$checkout" && ./uds run slim-dev --no-progress)
+fi
+
+validate_core
+(cd "$checkout" && ./uds zarf dev deploy src/falco --flavor upstream)
+
+k get crd policyreports.wgpolicyk8s.io >/dev/null
+k -n falco wait pod --all --for=condition=Ready --timeout=180s

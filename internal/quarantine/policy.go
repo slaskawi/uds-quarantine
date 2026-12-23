@@ -18,6 +18,7 @@ import (
 const (
 	NamespaceUIDAnnotation = "quarantine.uds.dev/namespace-uid"
 	Marker                 = "quarantine.uds.dev/quarantine"
+	RecoveryMarker         = "quarantine.uds.dev/recovery"
 	SelectorKey            = "quarantine.uds.dev/suspended"
 	GuardName              = "uds-quarantine-deny"
 	probePrefix            = "uds-quarantine-probe-"
@@ -132,15 +133,21 @@ func checkAdmission(ctx context.Context, policies networkingclient.NetworkPolicy
 	return nil
 }
 
-func (c *Controller) changeMarker(ctx context.Context, ns *corev1.Namespace, owner string) error {
+func (c *Controller) changeNamespaceState(ctx context.Context, ns *corev1.Namespace, owner string, recovering bool) error {
 	copy := ns.DeepCopy()
 	if copy.Labels == nil {
 		copy.Labels = make(map[string]string)
 	}
 	if owner == "" {
 		delete(copy.Labels, Marker)
+		delete(copy.Labels, RecoveryMarker)
 	} else {
 		copy.Labels[Marker] = owner
+		if recovering {
+			copy.Labels[RecoveryMarker] = "true"
+		} else {
+			delete(copy.Labels, RecoveryMarker)
+		}
 	}
 	_, err := c.Kube.CoreV1().Namespaces().Update(ctx, copy, metav1.UpdateOptions{})
 	return err

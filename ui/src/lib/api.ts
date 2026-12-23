@@ -10,6 +10,11 @@ export type PackageRow = {
   message?: string
 }
 
+export function packageAction(row: PackageRow) {
+  const quarantine = !row.quarantine && row.phase !== 'Error'
+  return { quarantine, label: quarantine ? 'Quarantine' : 'Recover' } as const
+}
+
 export async function listPackages() {
   const response = await fetch('/api/packages')
   if (!response.ok || response.redirected) throw new Error('Package status unavailable. Sign in again if needed.')

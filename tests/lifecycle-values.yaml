@@ -1,0 +1,4 @@
+eligiblePackages:
+  - ks-fixture-a/app
+  - ks-fixture-b/app
+  - keycloak/keycloak

@@ -8,13 +8,90 @@ a=ks-fixture-a
 b=ks-fixture-b
 test_image=python:3.13-alpine
 
-setup() {
+require_core_support() {
+  if ! k get crd packages.uds.dev -o json | jq -e '
+    .spec.versions[] | select(.served) |
+    .schema.openAPIV3Schema.properties.status.properties.phase.enum | index("Suspended")
+  ' >/dev/null; then
+    printf '%s\n' 'No compatible UDS Core cluster found. Run uds run setup-core, then uds run.' >&2
+    exit 1
+  fi
+}
+
+preflight() {
+  require_core_support
+  k get nodes -o json | jq -e '
+    .items | length > 0 and all(.[];
+      any(.status.conditions[]; .type == "Ready" and .status == "True"))
+  ' >/dev/null
+  k get namespace istio-system >/dev/null
+  k get crd policyreports.wgpolicyk8s.io >/dev/null
+  k -n falco get pods -o json | jq -e '
+    [.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")] |
+    length > 0 and all(.[];
+      any(.status.conditions[]; .type == "Ready" and .status == "True"))
+  ' >/dev/null
+}
+
+deployed() {
+  local generation
+  k -n "$app_namespace" rollout status deployment/uds-quarantine --timeout=120s
+  generation=$(k -n "$app_namespace" get package uds-quarantine -o jsonpath='{.metadata.generation}')
+  k -n "$app_namespace" get package uds-quarantine -o json | jq -e --argjson generation "$generation" '
+    .status.phase == "Ready" and .status.observedGeneration == $generation
+  ' >/dev/null
+  k get crd quarantines.quarantine.uds.dev >/dev/null
+  k get mutatingadmissionpolicy uds-quarantine-suspend-package >/dev/null
+  k get validatingadmissionpolicy uds-quarantine-protect-policy >/dev/null
+  k -n "$app_namespace" get pods -l app=uds-quarantine -o json | jq -e '
+    .items | length == 1 and all(.[];
+      any(.status.conditions[]; .type == "Ready" and .status == "True") and
+      all(.status.containerStatuses[]; .restartCount == 0))
+  ' >/dev/null
+}
+
+cleanup() {
+  local deleting label marker ns namespace_uid
   for ns in "$a" "$b"; do
-    if [[ -n $(k get namespace "$ns" --ignore-not-found -o name) ]]; then
-      printf 'Fixture namespace already exists: %s\n' "$ns" >&2
+    if [[ -z $(k get namespace "$ns" --ignore-not-found -o name) ]]; then
+      continue
+    fi
+    label=$(k get namespace "$ns" -o jsonpath='{.metadata.labels.quarantine\.uds\.dev/fixture}')
+    if [[ "$label" != true ]]; then
+      printf 'Refusing to modify unmarked namespace %s.\n' "$ns" >&2
       exit 1
     fi
+    namespace_uid=$(k get namespace "$ns" -o jsonpath='{.metadata.uid}')
+    deleting=$(k get namespace "$ns" -o jsonpath='{.metadata.deletionTimestamp}')
+    if [[ -n "$deleting" ]]; then
+      printf 'Fixture namespace is already terminating: %s\n' "$ns" >&2
+      exit 1
+    fi
+    release_fixture "$ns" "$namespace_uid"
+    marker=$(k get namespace "$ns" -o jsonpath='{.metadata.labels.quarantine\.uds\.dev/quarantine}')
+    if [[ -n "$marker" ]]; then
+      printf 'Fixture namespace remains quarantined: %s\n' "$ns" >&2
+      exit 1
+    fi
+    k -n "$ns" delete deployment -l quarantine.uds.dev/fixture=cold --ignore-not-found
+    k -n "$ns" delete networkpolicy fixture-custom-allow --ignore-not-found
+    k -n "$app_namespace" delete quarantine "$namespace_uid" --ignore-not-found
   done
+}
+
+setup() {
+  local deleting label ns
+  for ns in "$a" "$b"; do
+    if [[ -n $(k get namespace "$ns" --ignore-not-found -o name) ]]; then
+      label=$(k get namespace "$ns" -o jsonpath='{.metadata.labels.quarantine\.uds\.dev/fixture}')
+      deleting=$(k get namespace "$ns" -o jsonpath='{.metadata.deletionTimestamp}')
+      if [[ "$label" != true || -n "$deleting" ]]; then
+        printf 'Fixture namespace is not reusable: %s\n' "$ns" >&2
+        exit 1
+      fi
+    fi
+  done
+  docker image inspect "$test_image" >/dev/null 2>&1 || docker pull "$test_image"
   k3d image import --cluster "${context#k3d-}" "$test_image"
   fixture "$a" "$b"
   fixture "$b" "$a"
@@ -26,7 +103,7 @@ setup() {
 
 fixture() {
   local ns=$1 other=$2
-  k create -f - <<YAML
+  k apply -f - <<YAML
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -127,7 +204,8 @@ cold_peer() {
   local name=$1
   k -n "$b" get deployment web -o json |
     jq --arg name "$name" '
-      {apiVersion,kind,metadata:{name:$name,namespace:.metadata.namespace},spec} |
+      {apiVersion,kind,metadata:{name:$name,namespace:.metadata.namespace,
+        labels:{"quarantine.uds.dev/fixture":"cold"}},spec} |
       .spec.selector.matchLabels.fixture=$name | .spec.template.metadata.labels.fixture=$name |
       .spec.template.spec.containers[0].readinessProbe =
         {exec:{command:["python","-c","import socket; socket.create_connection((\"127.0.0.1\", 8080), timeout=3).close()"]},
@@ -161,8 +239,10 @@ spec:
 YAML
 }
 
-set_fixture_state() {
-  local namespace_uid=$1 package_uid=$2 desired=$3 current reference expected phase stamp
+set_state() {
+  local namespace=$1 package=$2 desired=$3 current reference expected phase stamp namespace_uid package_uid
+  namespace_uid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')
+  package_uid=$(k -n "$namespace" get package "$package" -o jsonpath='{.metadata.uid}')
   current=$(k -n "$app_namespace" get quarantine "$namespace_uid" --ignore-not-found -o json)
   stamp=$(date -u +%FT%TZ)
   if [[ "$desired" == true ]]; then
@@ -173,23 +253,23 @@ set_fixture_state() {
     phase=Released
   fi
   if [[ -z "$current" && "$desired" == true ]]; then
-    reference=$(jq -n --arg ns "$a" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" --arg at "$stamp" \
+    reference=$(jq -n --arg ns "$namespace" --arg pkg "$package" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" --arg at "$stamp" \
       '{apiVersion:"quarantine.uds.dev/v1alpha1",kind:"Quarantine",
-        metadata:{name:$nsUID}, spec:{namespace:$ns, package:"app", namespaceUID:$nsUID,
+        metadata:{name:$nsUID}, spec:{namespace:$ns, package:$pkg, namespaceUID:$nsUID,
           packageUID:$pkgUID, quarantine:true, reason:"Live quarantine test", requestedAt:$at}}' |
       k -n "$app_namespace" create -f - -o jsonpath='{.metadata.generation}')
   else
     local patch
-    patch=$(jq -ce --arg ns "$a" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" \
+    patch=$(jq -ce --arg ns "$namespace" --arg pkg "$package" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" \
       --arg expected "$expected" --argjson desired "$desired" --arg at "$stamp" '
-      if .spec.namespace == $ns and .spec.package == "app" and .spec.namespaceUID == $nsUID and
+      if .spec.namespace == $ns and .spec.package == $pkg and .spec.namespaceUID == $nsUID and
         .spec.packageUID == $pkgUID and .spec.quarantine != $desired and
         .status.observedGeneration == .metadata.generation and .status.phase == $expected
       then [{op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
         {op:"replace",path:"/spec/quarantine",value:$desired},
         {op:"replace",path:"/spec/reason",value:(if $desired then "Live quarantine test" else "Live release test" end)},
         {op:"replace",path:"/spec/requestedAt",value:$at}]
-      else error("fixture quarantine identity or prior state changed") end
+      else error("fixture quarantine identity or state changed") end
     ' <<< "$current")
     reference=$(k -n "$app_namespace" patch quarantine "$namespace_uid" --type=json -p "$patch" -o jsonpath='{.metadata.generation}')
   fi
@@ -197,9 +277,29 @@ set_fixture_state() {
     --for="jsonpath={.status.observedGeneration}=$reference" --for="jsonpath={.status.phase}=$phase" --timeout=90s
 }
 
+release_fixture() {
+  local namespace=$1 namespace_uid=$2 current patch reference stamp
+  current=$(k -n "$app_namespace" get quarantine "$namespace_uid" --ignore-not-found -o json)
+  if [[ -z "$current" || $(jq -r .spec.quarantine <<<"$current") == false ]]; then
+    return
+  fi
+  stamp=$(date -u +%FT%TZ)
+  patch=$(jq -ce --arg ns "$namespace" --arg nsUID "$namespace_uid" --arg at "$stamp" '
+    if .spec.namespace == $ns and .spec.package == "app" and .spec.namespaceUID == $nsUID
+    then [{op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
+      {op:"replace",path:"/spec/quarantine",value:false},
+      {op:"replace",path:"/spec/reason",value:"Fixture cleanup"},
+      {op:"replace",path:"/spec/requestedAt",value:$at}]
+    else error("fixture quarantine identity changed") end
+  ' <<<"$current")
+  reference=$(k -n "$app_namespace" patch quarantine "$namespace_uid" --type=json -p "$patch" -o jsonpath='{.metadata.generation}')
+  k -n "$app_namespace" wait quarantine "$namespace_uid" \
+    --for="jsonpath={.status.observedGeneration}=$reference" --for='jsonpath={.status.phase}=Released' --timeout=90s
+}
+
 run_checks() {
   local pod_a pod_b identity_a identity_b ip_a ip_b namespace_uid package_uid state_uid
-  local next_generation edit guard_uid replacement cold ip_cold description generated intended
+  local edit guard_uid replacement cold ip_cold description generated
   for ns in "$a" "$b"; do
     [[ $(k get namespace "$ns" -o json | jq -r '.metadata.labels["quarantine.uds.dev/fixture"]') == true ]]
   done
@@ -214,11 +314,17 @@ run_checks() {
 
   wait_probe connected "$b" web "$ip_a"
   wait_probe connected "$a" web "$ip_b"
-  # Claim the disposable selector with a differing value to clear any legacy co-owner.
+  # Use a distinct value to verify server-side apply ownership restoration.
   policy fixture-ssa app.kubernetes.io/verification --force-conflicts
   policy fixture-ssa app
-  set_fixture_state "$namespace_uid" "$package_uid" true
+  set_state "$a" app true
   state_uid=$(k -n "$app_namespace" get quarantine "$namespace_uid" -o jsonpath='{.metadata.uid}')
+  [[ $(k -n "$a" get package app -o jsonpath='{.metadata.annotations.uds\.dev/reconcile}') == suspended ]]
+  [[ $(k -n "$a" get package app -o jsonpath='{.metadata.annotations.quarantine\.uds\.dev/suspend-owner}') == "$state_uid" ]]
+  [[ $(k -n "$a" get package app -o jsonpath='{.status.phase}') == Suspended ]]
+  k -n "$a" get authorizationpolicy uds-quarantine-deny -o json | jq -e '
+    .spec.action == "DENY" and .spec.rules == [{}]
+  ' >/dev/null
   k -n "$a" get networkpolicies -o json | jq -e --arg owner "$state_uid" '
     any(.items[]; .metadata.name == "uds-quarantine-deny") and
     any(.items[]; .metadata.name | contains("-egress-dns-")) and
@@ -241,18 +347,9 @@ run_checks() {
   generated="allow-app-ingress-${description// /-}"
   edit=$(jq -nc --arg desc "$description" --arg uid "$package_uid" \
     '[{op:"test",path:"/metadata/uid",value:$uid},{op:"add",path:"/spec/network/allow/0/description",value:$desc}]')
-  next_generation=$(k -n "$a" patch package app --type=json -p "$edit" -o jsonpath='{.metadata.generation}')
-  k -n "$a" wait package/app --for="jsonpath={.status.observedGeneration}=$next_generation" \
-    --for='jsonpath={.status.phase}=Ready' --timeout=90s
-  k -n "$a" get networkpolicies -l "uds/package=app,uds/generation=$next_generation" -o json |
-    jq -e --arg owner "$state_uid" --arg name "$generated" '
-      any(.items[]; .metadata.name == $name) and
-      all(.items[] | select((.spec.ingress // [] | length) + (.spec.egress // [] | length) > 0);
-        [.spec.podSelector.matchExpressions[]? | select(.key == "quarantine.uds.dev/suspended" and .values == [$owner]) | .operator]
-        | sort == ["In","NotIn"])
-    ' >/dev/null
-  intended=$(k -n "$a" get networkpolicy "$generated" -o json | jq -cS '
-    {uid: .metadata.uid, spec} | del(.spec.podSelector.matchExpressions)' )
+  k -n "$a" patch package app --type=json -p "$edit" >/dev/null
+  k -n "$a" wait package/app --for='jsonpath={.status.phase}=Suspended' --timeout=90s
+  [[ $(k -n "$a" get package app -o jsonpath='{.metadata.annotations.uds\.dev/reconcile}') == suspended ]]
   if k label namespace "$a" quarantine.uds.dev/quarantine- --dry-run=server >/dev/null 2>&1; then
     printf '%s\n' 'Admission allowed removing the marker.' >&2
     exit 1
@@ -268,8 +365,19 @@ run_checks() {
   [[ "$replacement" != "$guard_uid" ]]
   wait_probe blocked "$b" "$cold" "$ip_a"
 
-  set_fixture_state "$namespace_uid" "$package_uid" false
-  [[ $(k -n "$a" get networkpolicy "$generated" -o json | jq -cS '{uid: .metadata.uid, spec}') == "$intended" ]]
+  set_state "$a" app false
+  k -n "$a" get package app -o json | jq -e '
+    .status.phase == "Ready" and
+    (.metadata.annotations["uds.dev/reconcile"] // "") == "" and
+    (.metadata.annotations["quarantine.uds.dev/suspend-owner"] // "") == ""
+  ' >/dev/null
+  if k -n "$a" get authorizationpolicy uds-quarantine-deny >/dev/null 2>&1; then
+    printf '%s\n' 'Istio deny remains after release.' >&2
+    exit 1
+  fi
+  k -n "$a" get networkpolicy "$generated" -o json | jq -e '
+    all(.spec.podSelector.matchExpressions[]?; .key != "quarantine.uds.dev/suspended")
+  ' >/dev/null
   wait_probe connected "$b" "$cold" "$ip_a"
   wait_probe connected "$a" web "$ip_cold"
   k -n "$a" get networkpolicy fixture-custom-allow -o json | jq -e '
@@ -284,8 +392,101 @@ run_checks() {
   printf '%s\n' 'Both fixture pods retained their UID and restart count.'
 }
 
+recovered() {
+  local ns
+  for ns in "$a" "$b"; do
+    k -n "$ns" get package app -o json | jq -e '
+      .status.phase == "Ready" and
+      (.metadata.annotations["uds.dev/reconcile"] // "") == "" and
+      (.metadata.annotations["quarantine.uds.dev/suspend-owner"] // "") == ""
+    ' >/dev/null
+    if k -n "$ns" get networkpolicy uds-quarantine-deny >/dev/null 2>&1 ||
+      k -n "$ns" get authorizationpolicy uds-quarantine-deny >/dev/null 2>&1; then
+      printf 'Containment resources remain in namespace %s.\n' "$ns" >&2
+      exit 1
+    fi
+  done
+  deployed
+}
+
+wait_http() {
+  local expected=$1 url=$2 code
+  for ((attempt=0; attempt<60; attempt++)); do
+    code=$(curl --connect-timeout 2 --max-time 5 --insecure --output /dev/null --silent --write-out '%{http_code}' "$url" || true)
+    if [[ "$code" == "$expected" ]]; then
+      printf 'HTTP %s: %s\n' "$url" "$code"
+      return
+    fi
+    sleep 1
+  done
+  printf 'Expected HTTP %s from %s, got %s.\n' "$expected" "$url" "$code" >&2
+  exit 1
+}
+
+keycloak_lifecycle() {
+  local current namespace_uid package_uid pod pod_uid state_uid
+  namespace_uid=$(k get namespace keycloak -o jsonpath='{.metadata.uid}')
+  package_uid=$(k -n keycloak get package keycloak -o jsonpath='{.metadata.uid}')
+  pod=$(k -n keycloak get pods -l app.kubernetes.io/name=keycloak -o json | jq -er '
+    [.items[] | select(any(.spec.containers[]; .name == "keycloak"))] |
+    if length == 1 then .[0].metadata.name else error("expected one Keycloak pod") end')
+  pod_uid=$(k -n keycloak get pod "$pod" -o jsonpath='{.metadata.uid}')
+
+  wait_http 200 https://sso.uds.dev/realms/uds
+  k -n keycloak exec "$pod" -c keycloak -- \
+    bash -c 'rm -f /tmp/payload; cp /bin/bash /tmp/payload; chmod 755 /tmp/payload; /tmp/payload -c "echo executed"'
+
+  for ((attempt=0; attempt<90; attempt++)); do
+    current=$(k -n "$app_namespace" get quarantine "$namespace_uid" --ignore-not-found -o json)
+    if [[ -n "$current" ]] && jq -e --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" '
+      .spec.namespace == "keycloak" and .spec.package == "keycloak" and
+      .spec.namespaceUID == $nsUID and .spec.packageUID == $pkgUID and
+      .spec.quarantine == true and .status.phase == "Policies applied" and
+      (.spec.reason | startswith("Falco critical:"))
+    ' <<<"$current" >/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  if ((attempt == 90)); then
+    printf '%s\n' 'Falco did not quarantine Keycloak.' >&2
+    exit 1
+  fi
+
+  state_uid=$(jq -r .metadata.uid <<<"$current")
+  k -n keycloak get package keycloak -o json | jq -e --arg owner "$state_uid" '
+    .status.phase == "Suspended" and .metadata.annotations["uds.dev/reconcile"] == "suspended" and
+    .metadata.annotations["quarantine.uds.dev/suspend-owner"] == $owner
+  ' >/dev/null
+  k -n keycloak get networkpolicy uds-quarantine-deny >/dev/null
+  k -n keycloak get authorizationpolicy uds-quarantine-deny >/dev/null
+  k -n keycloak get policyreport falco-policy-report -o json | jq -e --arg pod "$pod" '
+    any(.results[]; .source == "Falco" and .result == "fail" and .severity == "critical" and
+      .properties["k8s.pod.name"] == $pod)
+  ' >/dev/null
+  wait_http 503 https://sso.uds.dev/realms/uds
+
+  set_state keycloak keycloak false
+  k -n keycloak get package keycloak -o json | jq -e '
+    .status.phase == "Ready" and (.metadata.annotations["uds.dev/reconcile"] // "") == "" and
+    (.metadata.annotations["quarantine.uds.dev/suspend-owner"] // "") == ""
+  ' >/dev/null
+  if k -n keycloak get networkpolicy uds-quarantine-deny >/dev/null 2>&1 ||
+    k -n keycloak get authorizationpolicy uds-quarantine-deny >/dev/null 2>&1; then
+    printf '%s\n' 'Keycloak containment resources remain after release.' >&2
+    exit 1
+  fi
+  [[ $(k -n keycloak get pod "$pod" -o jsonpath='{.metadata.uid}') == "$pod_uid" ]]
+  wait_http 200 https://sso.uds.dev/realms/uds
+}
+
 case ${1:-} in
-  setup) setup ;;
-  check) run_checks ;;
-  *) printf 'Usage: %s setup|check\n' "$0" >&2; exit 2 ;;
+  preflight) preflight ;;
+  deployed) deployed ;;
+  cleanup) cleanup ;;
+  setup) require_core_support; setup ;;
+  check) require_core_support; run_checks ;;
+  recovered) recovered ;;
+  keycloak) require_core_support; keycloak_lifecycle ;;
+  *) printf 'Usage: %s preflight|deployed|cleanup|setup|check|recovered|keycloak\n' "$0" >&2; exit 2 ;;
 esac

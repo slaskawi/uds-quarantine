@@ -23,7 +23,8 @@ func testStore(t *testing.T, objects ...runtime.Object) (*Store, Target) {
 	t.Helper()
 	pkg := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "uds.dev/v1alpha1", "kind": "Package",
-		"metadata": map[string]any{"namespace": "fixture", "name": "app", "uid": "package-uid"},
+		"metadata": map[string]any{"namespace": "fixture", "name": "app", "uid": "package-uid", "generation": int64(1)},
+		"status":   map[string]any{"phase": "Ready", "observedGeneration": int64(1)},
 	}}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "namespace-uid"}}
 	objects = append(objects, ns)
@@ -168,6 +169,200 @@ func TestReleaseRestoresOnlyOwnedSelector(t *testing.T) {
 	}
 }
 
+func TestPackageSuspensionAndAuthorizationLifecycle(t *testing.T) {
+	ctx := context.Background()
+	const owner = types.UID("state-uid")
+	store, target := testStore(t)
+	controller := Controller{Store: store}
+
+	if err := controller.suspendPackage(ctx, target, owner); !errors.Is(err, errPackagePending) {
+		t.Fatalf("initial suspension = %v", err)
+	}
+	packages := store.Dynamic.Resource(Packages).Namespace(target.Namespace)
+	pkg, err := packages.Get(ctx, target.Package, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.GetAnnotations()[ReconcileAnnotation] != ReconcileSuspended ||
+		pkg.GetAnnotations()[SuspensionOwnerAnnotation] != string(owner) {
+		t.Fatalf("Package annotations = %v", pkg.GetAnnotations())
+	}
+	if err := unstructured.SetNestedField(pkg.Object, "Suspended", "status", "phase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.suspendPackage(ctx, target, owner); err != nil {
+		t.Fatalf("completed suspension = %v", err)
+	}
+
+	if err := controller.ensureDenyAuthorization(ctx, target.Namespace, owner); err != nil {
+		t.Fatal(err)
+	}
+	authorizations := store.Dynamic.Resource(AuthorizationPolicies).Namespace(target.Namespace)
+	policy, err := authorizations.Get(ctx, DenyAuthorizationName, metav1.GetOptions{})
+	if err != nil || policy.GetAnnotations()[Marker] != string(owner) {
+		t.Fatalf("AuthorizationPolicy = %+v, %v", policy, err)
+	}
+
+	if err := controller.resumePackage(ctx, target, owner); !errors.Is(err, errPackagePending) {
+		t.Fatalf("initial resume = %v", err)
+	}
+	pkg, err = packages.Get(ctx, target.Package, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkg.GetAnnotations()) != 0 {
+		t.Fatalf("Package annotations remain: %v", pkg.GetAnnotations())
+	}
+	if err := unstructured.SetNestedField(pkg.Object, "Ready", "status", "phase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.resumePackage(ctx, target, owner); err != nil {
+		t.Fatalf("completed resume = %v", err)
+	}
+	if err := controller.removeDenyAuthorization(ctx, target.Namespace, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizations.Get(ctx, DenyAuthorizationName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("deny AuthorizationPolicy remains: %v", err)
+	}
+}
+
+func TestPackageSuspensionDoesNotClaimAnotherOwner(t *testing.T) {
+	ctx := context.Background()
+	store, target := testStore(t)
+	packages := store.Dynamic.Resource(Packages).Namespace(target.Namespace)
+	pkg, err := packages.Get(ctx, target.Package, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.SetAnnotations(map[string]string{ReconcileAnnotation: ReconcileSuspended})
+	if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	controller := Controller{Store: store}
+	if err := controller.suspendPackage(ctx, target, "state-uid"); err == nil || errors.Is(err, errPackagePending) {
+		t.Fatalf("claimed an existing suspension: %v", err)
+	}
+	if err := controller.resumePackage(ctx, target, "state-uid"); err == nil || errors.Is(err, errPackagePending) {
+		t.Fatalf("removed an existing suspension: %v", err)
+	}
+}
+
+func TestControllerContainmentAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	const owner = types.UID("state-uid")
+	allow := &netv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: "fixture", UID: "allow-uid"},
+		Spec: netv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Ingress:     []netv1.NetworkPolicyIngressRule{{}},
+		},
+	}
+	store, target := testStore(t, allow)
+	packages := store.Dynamic.Resource(Packages).Namespace(target.Namespace)
+	pkg, err := packages.Get(ctx, target.Package, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.SetAnnotations(map[string]string{
+		ReconcileAnnotation: ReconcileSuspended, SuspensionOwnerAnnotation: string(owner),
+	})
+	if err := unstructured.SetNestedField(pkg.Object, "Suspended", "status", "phase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	kube := store.Kube.(*kubefake.Clientset)
+	locked := false
+	kube.PrependReactor("update", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ns := action.(ktesting.UpdateAction).GetObject().(*corev1.Namespace)
+		locked = ns.Labels[Marker] != ""
+		return false, nil, nil
+	})
+	kube.PrependReactor("create", "networkpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		req := action.(ktesting.CreateActionImpl)
+		if len(req.GetCreateOptions().DryRun) == 0 {
+			return false, nil, nil
+		}
+		policy := req.GetObject().(*netv1.NetworkPolicy).DeepCopy()
+		if locked {
+			if policy.Name == probeName {
+				denied := apierrors.NewForbidden(netv1.Resource("networkpolicies"), policy.Name, errors.New("quarantine probe"))
+				denied.ErrStatus.Details.Causes = []metav1.StatusCause{{Message: probeDenial}}
+				return true, nil, denied
+			}
+			policy.Spec.PodSelector.MatchExpressions = append(policy.Spec.PodSelector.MatchExpressions,
+				metav1.LabelSelectorRequirement{Key: SelectorKey, Operator: metav1.LabelSelectorOpIn, Values: []string{string(owner)}},
+				metav1.LabelSelectorRequirement{Key: SelectorKey, Operator: metav1.LabelSelectorOpNotIn, Values: []string{string(owner)}},
+			)
+		}
+		return true, policy, nil
+	})
+	kube.PrependReactor("update", "networkpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		policy := action.(ktesting.UpdateAction).GetObject().(*netv1.NetworkPolicy)
+		policy.Spec.PodSelector.MatchExpressions = slices.DeleteFunc(policy.Spec.PodSelector.MatchExpressions,
+			func(term metav1.LabelSelectorRequirement) bool { return term.Key == SelectorKey })
+		if locked {
+			policy.Spec.PodSelector.MatchExpressions = append(policy.Spec.PodSelector.MatchExpressions,
+				metav1.LabelSelectorRequirement{Key: SelectorKey, Operator: metav1.LabelSelectorOpIn, Values: []string{string(owner)}},
+				metav1.LabelSelectorRequirement{Key: SelectorKey, Operator: metav1.LabelSelectorOpNotIn, Values: []string{string(owner)}},
+			)
+		}
+		return false, nil, nil
+	})
+
+	controller := Controller{Store: store}
+	phase, err := controller.reconcile(ctx, owner, Spec{Target: target, Quarantine: true})
+	if err != nil || phase != "Policies applied" {
+		t.Fatalf("containment = %q, %v", phase, err)
+	}
+	if _, err := store.Dynamic.Resource(AuthorizationPolicies).Namespace(target.Namespace).
+		Get(ctx, DenyAuthorizationName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("missing deny AuthorizationPolicy: %v", err)
+	}
+
+	if _, err := controller.reconcile(ctx, owner, Spec{Target: target}); !errors.Is(err, errPackagePending) {
+		t.Fatalf("start recovery = %v", err)
+	}
+	if _, err := controller.reconcile(ctx, owner, Spec{Target: target}); !errors.Is(err, errPackagePending) {
+		t.Fatalf("resume Package = %v", err)
+	}
+	pkg, err = packages.Get(ctx, target.Package, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(pkg.Object, "Ready", "status", "phase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	phase, err = controller.reconcile(ctx, owner, Spec{Target: target})
+	if err != nil || phase != "Released" {
+		t.Fatalf("recovery = %q, %v", phase, err)
+	}
+	ns, err := kube.CoreV1().Namespaces().Get(ctx, target.Namespace, metav1.GetOptions{})
+	if err != nil || ns.Labels[Marker] != "" || ns.Labels[RecoveryMarker] != "" {
+		t.Fatalf("namespace state remains: %v, %v", ns.Labels, err)
+	}
+	if _, err := store.Dynamic.Resource(AuthorizationPolicies).Namespace(target.Namespace).
+		Get(ctx, DenyAuthorizationName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("deny AuthorizationPolicy remains: %v", err)
+	}
+	restored, err := kube.NetworkingV1().NetworkPolicies(target.Namespace).Get(ctx, allow.Name, metav1.GetOptions{})
+	if err != nil || suspended(restored, owner) {
+		t.Fatalf("allow policy was not restored: %v", err)
+	}
+}
+
 func TestActivationContinuesAfterPolicyFailure(t *testing.T) {
 	ctx := context.Background()
 	const owner = types.UID("state-uid")
@@ -233,7 +428,7 @@ func TestProtectedTargets(t *testing.T) {
 			t.Errorf("allowed %s", target)
 		}
 	}
-	if _, err := ParseEligible([]string{"uds-example/app", "istio-example/app"}, "uds-quarantine"); err != nil {
+	if _, err := ParseEligible([]string{"uds-example/app", "istio-example/app", "keycloak/keycloak"}, "uds-quarantine"); err != nil {
 		t.Fatalf("ordinary application namespace prefixes must remain eligible: %v", err)
 	}
 }
@@ -242,9 +437,13 @@ func TestDiscoveryAndProtection(t *testing.T) {
 	ctx := context.Background()
 	store, wanted := testStore(t)
 	store.Eligible = nil
-	if targets, err := store.Discover(ctx); err != nil || targets[wanted.Namespace].Target != wanted {
-		t.Fatalf("discover = %+v, %v", targets, err)
+	if targets, err := store.Discover(ctx); err != nil || targets[wanted.Namespace].Target != (Target{}) {
+		t.Fatalf("unenrolled discovery = %+v, %v", targets, err)
 	}
+	if _, err := store.Resolve(ctx, wanted.Namespace, ""); !errors.Is(err, ErrTarget) {
+		t.Fatalf("resolved an unenrolled Package: %v", err)
+	}
+	store.Eligible = map[string]string{wanted.Namespace: wanted.Package}
 	if target, err := store.Resolve(ctx, wanted.Namespace, ""); err != nil || target != wanted {
 		t.Fatalf("resolve discovered namespace = %+v, %v", target, err)
 	}
@@ -275,7 +474,7 @@ func TestDiscoveryAndProtection(t *testing.T) {
 	if targets, err := store.Discover(ctx); err != nil || targets[wanted.Namespace].Target != (Target{}) {
 		t.Fatalf("ignored narrowing: %+v, %v", targets, err)
 	}
-	store.Eligible = nil
+	store.Eligible = map[string]string{wanted.Namespace: wanted.Package}
 	ns, err := store.Kube.CoreV1().Namespaces().Get(ctx, wanted.Namespace, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)

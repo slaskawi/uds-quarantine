@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { listPackages, setQuarantine, singleRefresh, validReason, type PackageRow } from '$lib/api'
+  import { listPackages, packageAction, setQuarantine, singleRefresh, validReason, type PackageRow } from '$lib/api'
   import '../style.css'
 
   let rows = $state<PackageRow[]>([])
@@ -47,12 +47,12 @@
 
 <svelte:head>
   <title>UDS Quarantine</title>
-  <meta name="description" content="NetworkPolicy quarantine for UDS application packages" />
+  <meta name="description" content="Containment and recovery for UDS application packages" />
 </svelte:head>
 
 <main class="mx-auto max-w-6xl px-5 py-10 sm:px-8">
   <h1 class="text-3xl font-semibold tracking-tight">UDS Quarantine</h1>
-  <p class="mt-2 text-sm text-slate-300">Quarantine restricts fresh network transports. Existing mesh tunnels can carry new HTTP requests after policies are applied.</p>
+  <p class="mt-2 max-w-3xl text-sm text-slate-300">Quarantine suspends Package reconciliation and applies namespace-wide ingress and egress controls. Recovery requires an explicit administrator decision.</p>
 
   {#if loadError}
     <p role="status" class="mt-5 text-rose-300">{loadError}</p>
@@ -77,23 +77,25 @@
         </thead>
         <tbody>
           {#each rows as row (row.packageUID)}
+            {@const action = packageAction(row)}
             <tr class="border-t border-slate-700">
               <td class="p-3 font-mono">{row.namespace}</td>
               <th scope="row" class="p-3 font-medium">{row.package}</th>
               <td class="p-3">
-                <span class:text-rose-300={row.phase === 'Error'}
-                  class:text-amber-300={row.phase === 'Pending'}>{row.phase}</span>
+                <span class:text-rose-300={row.phase === 'Error' || row.phase === 'Policies applied'}
+                  class:text-amber-300={row.phase === 'Pending'}
+                  class:text-emerald-300={row.phase === 'Ready' || row.phase === 'Released'}>{row.phase}</span>
                 {#if row.message}<p class="mt-1 text-slate-300">{row.message}</p>{/if}
               </td>
               <td class="max-w-64 break-words p-3 text-slate-300">{row.reason || '—'}</td>
               <td class="p-3">
                 <button disabled={saving || !!loadError || (row.phase === 'Pending' && !row.quarantine)}
                   onclick={() => {
-                    selection = { row, on: !row.quarantine && row.phase !== 'Error' }
+                    selection = { row, on: action.quarantine }
                     reason = ''
                     actionError = ''
                   }}>
-                  {row.quarantine || row.phase === 'Error' ? 'Unquarantine' : 'Quarantine'}
+                  {action.label}
                 </button>
               </td>
             </tr>
@@ -106,7 +108,7 @@
   {#if selection}
     <form class="mt-5 grid max-w-xl gap-3 rounded-lg border border-slate-700 bg-slate-900 p-4" onsubmit={submit}>
       <label for="reason">
-        {selection.on ? 'Quarantine' : 'Unquarantine'} {selection.row.namespace}/{selection.row.package}
+        {selection.on ? 'Quarantine' : 'Recover'} {selection.row.namespace}/{selection.row.package}
       </label>
       <input id="reason" placeholder="Reason" aria-label="Reason" bind:value={reason} required />
       {#if [...reason].length > 256}<p role="status" class="text-rose-300">Use 256 characters or fewer.</p>{/if}
